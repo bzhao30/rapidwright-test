@@ -79,21 +79,11 @@ All have 0 route errors.
 
 ### What we learned
 
-**CVA6 (where the flow pays off)**
-- Flat Vivado gets slower and worse as cores are added: 82.5 MHz at 12 cores, 69.0 at 21.
-- Ours builds one core regardless of count, so time stays flat and the core's timing carries over.
-- One tile alone reaches about 103 MHz on the V80. Upstream CVA6 targets 50 MHz on Xilinx boards.
-- Flat loses its Fmax inside the cores (the load path), not between them.
-- Full block optimization (fanout replicas, `phys_opt_design`, tighter target) took the block from 86 to 96-99 MHz.
-- A tile needs two clock regions side by side. The V80 has room for exactly 21 such copies (7 rows x 3).
+**CVA6 (where the flow pays off).** Flat Vivado gets slower and worse as cores are added, from 82.5 MHz at 12 cores to 69.0 at 21. Our flow builds one core regardless of the count, so its compile time stays flat and the core's own timing carries over to every copy. One tile alone reaches about 103 MHz on the V80, twice the 50 MHz upstream CVA6 targets on Xilinx boards. Flat loses its Fmax inside the cores, on CVA6's load path, not on the wires between them. Giving the block Vivado's full optimization (fanout replicas, `phys_opt_design` and a tighter target) raised it from 86 to 96-99 MHz. A tile needs two clock regions side by side, and the V80 has room for exactly 21 such copies (7 rows by 3).
 
-**systolic64**
-- Every critical path is an SLR crossing between copies. RWRoute isn't timing-driven on Versal (about 2 ns per hop).
-- Block orientation matters: put the narrow bus across SLR boundaries, or routing congests.
+**systolic64.** Every critical path is an SLR crossing between copies. RWRoute is not timing-driven on Versal and takes about 2 ns per hop, so our Fmax falls below flat's. The block's orientation also matters: the narrow bus must cross the SLR boundaries, or routing congests.
 
-**multicore**
-- Doesn't beat flat: Vivado placing the logic around the copies costs 12+ minutes on its own.
-- Keep a cluster's cores in one block; splitting them across copies cost 30% Fmax.
+**multicore.** This design does not beat flat. Vivado placing the logic around the copies takes 12 minutes or more on its own. A cluster's cores must stay in one block, since splitting them across copies cost 30% of Fmax.
 
 ### Known issues
 
