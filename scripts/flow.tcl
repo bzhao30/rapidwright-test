@@ -6,9 +6,19 @@
 set ::STARTED [clock seconds]
 # Extra setup uncertainty while the block is placed and routed, to leave slack for the copies.
 set ::BLOCK_MARGIN_NS 0.175
+# Blocks with at least this many LUT cells get Vivado's full optimization (cmd_impl).
+set ::LARGE_BLOCK_LUTS 20000
+# A large block is placed and routed for this fraction of the period less than asked for, since
+# Vivado stops improving a path once it meets the target.
+set ::LARGE_BLOCK_SQUEEZE 0.2
 
 proc die {msg} {
     error $msg
+}
+
+# Wall time since the process started, for finding where a slow run lost time.
+proc stamp {msg} {
+    puts "STAMP [expr {[clock seconds] - $::STARTED}] s: $msg"
 }
 
 proc write_file {path text} {
@@ -48,6 +58,19 @@ proc cell_counts {} {
         dict set counts $name [llength [get_cells -quiet -hierarchical -filter $filter]]
     }
     return $counts
+}
+
+# Loads the device, which takes most of a minute, then waits until run.py writes "ready" in the
+# work directory. run.py starts such a process early, so the device is loaded when its input exists.
+proc load_device_and_wait {why} {
+    stamp "started"
+    link_design -part $::PART
+    close_design
+    stamp "device loaded"
+    while {![file exists ready]} {
+        if {[file exists abort]} { die $why }
+        after 500
+    }
 }
 
 proc route_errors {} {
@@ -91,48 +114,113 @@ proc dump_paths {path count} {
     close $f
 }
 
-# Synthesizes the repeated unit alone. Only the EDIF is written: RapidWright reads it directly,
-# and a checkpoint would cost another minute.
+# Synthesizes the repeated unit alone, with the parameters its instances have. Only the EDIF is
+# written: RapidWright reads it directly, and a checkpoint would cost another minute.
 proc cmd_synth_unit {params} {
     read_sources [dict get $params sources]
-    synth_design -top [dict get $params unit] -part $::PART -mode out_of_context -max_dsp -1
+    set args [list -top [dict get $params unit] -part $::PART -mode out_of_context -max_dsp -1 {*}[source_args]]
+    foreach g [dict get $params unit_generics] { lappend args -generic $g }
+    if {[dict exists $params synth_args]} { lappend args {*}[dict get $params synth_args] }
+    synth_design {*}$args
     write_edif -force unit.edf
     return [dict create counts [cell_counts]]
 }
 
-# Synthesizes the top with the unit as a black box, so this is only the wiring between units.
-# units.txt lists the unit instances, from which run.py reads the unit grid.
+# Synthesizes the top with the unit as a black box, so this is only the logic around the units.
+# The hierarchy is flattened, so every unit, however deep in the RTL, is a cell of the top named
+# by its full path (g_cl[0].u_cl/g_core[1].u_core), and so is the logic around it.
 proc cmd_synth_top {params} {
-    set args [list -top $::TOP -part $::PART -mode out_of_context -flatten_hierarchy none]
-    foreach g $::GENERICS { lappend args -generic $g }
     read_sources [dict get $params sources]
-    synth_design {*}$args
+    synth_design {*}[top_synth_args full]
     set boxes [get_cells -quiet -filter {IS_BLACKBOX}]
     if {[llength $boxes] == 0} { die "the top has no black-box unit instances" }
-    set boxes [lsort -dictionary $boxes]
-    set first [get_property NAME [lindex $boxes 0]]
-    write_file units.txt "[join [get_property NAME $boxes] \n]\n"
-    # The wires between the first unit and each unit it connects to directly, so Claude knows
-    # how wide the buses between neighbors are. Nets that reach more units (clock, reset) are skipped.
-    set wires {}
-    foreach net [get_nets -quiet -of_objects [get_pins -quiet -of_objects [lindex $boxes 0]]] {
-        set others [lsearch -all -inline -not -exact [get_property NAME [get_cells -quiet -of_objects $net]] $first]
-        if {[llength $others] == 1} { dict incr wires [lindex $others 0] }
-    }
-    set text ""
-    dict for {name count} $wires { append text "$name $count\n" }
-    write_file neighbors.txt $text
     write_edif -force top.edf
     return [dict create units [llength $boxes]]
 }
 
-# Routes the placed block with CONTAIN_ROUTING on. A V80 flop's CE and reset pins are driven
-# only from SLL tiles, and those columns are holes in a PBlock's contained tile set, so those
-# nets can never route contained. They are routed first without it and locked, then everything
-# else routes contained. rapidwright.py harness rejects any route that leaves the PBlock.
+# Elaborates the design with the modules in params "stubs" as black boxes, in its own process.
+# Elaborating only the structure is fast (42 s for multicore, where a full elaboration of
+# systolic64 takes 134), and it finishes before the unit's synthesis, so Claude can start then.
+# run.py picks the unit from what this writes:
+#   cells.txt   every module instance: name, RTL module, elaborated module (which differs when
+#               the parameters do, such as mc_core__parameterized0)
+#   params.txt  instance, parameter, value, for each instance of a module with 2 or more
+#   wires.txt   for the first instance of each such module, one line per wire (bit) from it:
+#               the module, the instance, how many other cells the wire reaches at the
+#               instance's level, and up to 8 of them. run.py tells neighbors from the logic
+#               around the units.
+proc cmd_hier {params} {
+    read_sources [dict get $params sources]
+    synth_design -rtl -rtl_skip_mlo -name rtl {*}[top_synth_args none]
+    set members {}
+    set text ""
+    foreach c [get_cells -quiet -hierarchical -filter {!IS_PRIMITIVE || IS_BLACKBOX}] {
+        set module [get_property ORIG_REF_NAME $c]
+        if {$module eq ""} { set module [get_property REF_NAME $c] }
+        append text "[get_property NAME $c]\t$module\t[get_property REF_NAME $c]\n"
+        dict lappend members $module $c
+    }
+    write_file cells.txt $text
+    set names [dict get $params param_names]
+    set ptext ""
+    set wtext ""
+    dict for {module insts} $members {
+        if {[llength $insts] < 2} { continue }
+        if {[dict exists $names $module]} {
+            foreach c $insts {
+                foreach p [dict get $names $module] {
+                    append ptext "[get_property NAME $c]\t$p\t[get_property -quiet $p $c]\n"
+                }
+            }
+        }
+        set first [lindex [lsort -dictionary $insts] 0]
+        set self [get_property NAME $first]
+        foreach net [get_nets -quiet -boundary_type upper -of_objects [get_pins -quiet -of_objects $first]] {
+            if {[string match *<const* [get_property NAME $net]]} { continue }
+            set others [lsort -unique [get_property NAME [get_cells -quiet -of_objects [get_pins -quiet -of_objects $net]]]]
+            set others [lsearch -all -inline -not -exact $others $self]
+            append wtext "$module\t$self\t[llength $others]\t[join [lrange $others 0 7] \t]\n"
+        }
+    }
+    write_file params.txt $ptext
+    write_file wires.txt $wtext
+    if {[dict exists $params sizes] && [dict get $params sizes]} {
+        # How many elaborated cells each instance holds directly, to weigh modules by size.
+        set n {}
+        foreach c [get_cells -quiet -hierarchical -filter {IS_PRIMITIVE}] {
+            set name [get_property NAME $c]
+            dict incr n [string range $name 0 [expr {[string last / $name] - 1}]]
+        }
+        set stext ""
+        dict for {inst count} $n { append stext "$inst\t$count\n" }
+        write_file sizes.txt $stext
+    }
+    return [dict create modules [dict size $members]]
+}
+
+proc top_synth_args {flatten} {
+    set args [list -top $::TOP -part $::PART -mode out_of_context -flatten_hierarchy $flatten]
+    foreach g $::GENERICS { lappend args -generic $g }
+    return [concat $args [source_args]]
+}
+
+# The include directories and defines of a .f file list, for every synth_design.
+proc source_args {} {
+    set args {}
+    if {[llength $::INCLUDE_DIRS] > 0} { lappend args -include_dirs $::INCLUDE_DIRS }
+    foreach d $::DEFINES { lappend args -verilog_define $d }
+    return $args
+}
+
+# Routes the placed block with CONTAIN_ROUTING on. A V80 flop's CE and reset pins (R, S, CLR,
+# PRE), and a LUTRAM's write enable (WE), are driven only from SLL tiles, and those columns are
+# holes in a PBlock's contained tile set, so those nets can never route contained. They are routed
+# first without it and locked, then everything else routes contained. rapidwright.py harness
+# rejects any route that leaves the PBlock. Without CLR and PRE, the reset replicas of a large
+# block's fanout optimization stayed unroutable (an hour in route_design on the CVA6 block).
 proc route_contained {pblock} {
     set ctrl [get_nets -quiet -of_objects \
-        [get_pins -hierarchical -filter {REF_PIN_NAME == CE || REF_PIN_NAME == R || REF_PIN_NAME == S}] \
+        [get_pins -hierarchical -filter {REF_PIN_NAME == CE || REF_PIN_NAME == R || REF_PIN_NAME == S || REF_PIN_NAME == CLR || REF_PIN_NAME == PRE || REF_PIN_NAME == WE}] \
         -filter {TYPE == SIGNAL}]
     set_property CONTAIN_ROUTING 0 $pblock
     if {[llength $ctrl] > 0} {
@@ -149,28 +237,57 @@ proc route_contained {pblock} {
 # a minute to load, is loaded by the time the block exists. run.py then writes "ready" with the
 # PBlock ranges.
 proc cmd_impl {params} {
-    link_design -part $::PART
-    close_design
-    while {![file exists ready]} {
-        if {[file exists abort]} { die "the block was not built" }
-        after 500
-    }
+    load_device_and_wait "the block was not built"
+    stamp "block ready"
     set ranges [string trim [read_file ready]]
     regexp -line {^CLOCK (\S+)} [read_file [dict get $params info]] -> clock
     open_checkpoint [dict get $params harness_dcp]
+    stamp "opened"
     create_clock -name $clock -period $::PERIOD [get_ports $clock]
     set pb [create_pblock pb_block]
     resize_pblock $pb -add $ranges
     add_cells_to_pblock $pb -top
     set_property IS_SOFT 0 $pb
-    set_clock_uncertainty -setup $::BLOCK_MARGIN_NS [get_clocks $clock]
     lock_design -level placement
-    opt_design
-    # Fanout replicas give port nets several loads, which then miss timing between blocks.
-    place_design -no_fanout_opt
-    route_contained $pb
-    set_clock_uncertainty -setup 0.0 [get_clocks $clock]
     set flops [get_cells -quiet -filter {NAME =~ *_rw_inline_flop}]
+    set luts [llength [get_cells -quiet -hierarchical -filter {REF_NAME =~ LUT*}]]
+    set large [expr {$luts >= $::LARGE_BLOCK_LUTS}]
+    # A small block (systolic64's 8x4, a few thousand LUTs) gets the fast settings: RuntimeOptimized
+    # opt and placement (about 30 s faster at the same Fmax, run53 and run104), and no fanout
+    # replicas, which gave port nets several loads that then missed timing between blocks.
+    # A large block gets the full optimization: default opt, fanout replicas and phys_opt, with
+    # the port flops DONT_TOUCH so they are not replicated, and a target LARGE_BLOCK_SQUEEZE
+    # tighter. On run106's CVA6 block in the same PBlock (one CVA6 alone, flat, reaches 103 MHz):
+    #   fast settings, 12 ns          86.3 MHz, 14 min
+    #   fast settings, 8 ns           91.7 MHz, 43 min
+    #   full optimization, 8 ns       98.4 MHz, 32 min, port flop slack +1.8 / +5.5 ns
+    # The default placement is kept for large blocks: on run98's CVA6 block RuntimeOptimized
+    # routed in 19.2 min against 9.4 and missed 12 ns.
+    if {$large} {
+        set margin [expr {max($::BLOCK_MARGIN_NS, $::LARGE_BLOCK_SQUEEZE * $::PERIOD)}]
+        set_property DONT_TOUCH 1 $flops
+        set place_args {}
+        set opt_args {}
+    } else {
+        set margin $::BLOCK_MARGIN_NS
+        set place_args {-no_fanout_opt -directive RuntimeOptimized}
+        set opt_args {-directive RuntimeOptimized}
+    }
+    if {[dict exists $params place_directive]} {
+        set place_args [list -no_fanout_opt -directive [dict get $params place_directive]]
+    }
+    set_clock_uncertainty -setup $margin [get_clocks $clock]
+    opt_design {*}$opt_args
+    stamp "$luts LUTs, margin $margin ns: place_design $place_args"
+    place_design {*}$place_args
+    if {$large} {
+        phys_opt_design
+    }
+    stamp "placed"
+    route_contained $pb
+    stamp "routed"
+    set_clock_uncertainty -setup 0.0 [get_clocks $clock]
+    if {$large} { set_property DONT_TOUCH 0 $flops }
     set result [dict create wns [worst_slack max] whs [worst_slack min] errors [route_errors]]
     dict set result fmax [fmax_of [dict get $result wns]]
     # Paths through the port flops stand in for the routes to the neighboring copies.
@@ -183,6 +300,75 @@ proc cmd_impl {params} {
     return $result
 }
 
+# Places the logic around the copies, which RapidWright cannot place, and routes the array: the
+# wires between copies and that logic, the clock and the constants (rapidwright.py array leaves
+# them to Vivado here). Everything placed is locked first, and every signal net already routed in
+# full, which is the routing inside each copy. (lock_design -level routing, then unlocking the
+# clock and constants, ran over 25 minutes on run64; this takes 8 s.)
+# Places and routes the logic around the copies while the block is built: each block is a
+# placeholder (one flop per port bit, rapidwright.py shell), held in its copy's rectangle, which
+# is closed to everything else. rapidwright.py unshell then takes the placeholders out again.
+proc cmd_shell {params} {
+    load_device_and_wait "the shell was not built"
+    set clock [dict get $params clock]
+    read_edif [dict get $params shell_edf]
+    link_design -top $::TOP -part $::PART -mode out_of_context
+    stamp "opened"
+    create_clock -name $clock -period $::PERIOD [get_ports $clock]
+    set_property HD.CLK_SRC $::CLK_SRC [get_ports $clock]
+    foreach line [split [string trim [read_file [dict get $params shell_pblocks]]] \n] {
+        set pb [create_pblock pb_[lindex $line 0]]
+        resize_pblock $pb -add [lrange $line 1 end]
+        add_cells_to_pblock $pb [get_cells [lindex $line 0]]
+        set_property EXCLUDE_PLACEMENT 1 $pb
+    }
+    # No opt_design: it would remove the placeholders, which drive nothing or are driven by nothing.
+    # No replication or physical synthesis either: they add ports to the blocks (run91).
+    place_design -directive RuntimeOptimized -no_fanout_opt -no_psip
+    stamp "placed"
+    route_design -directive RuntimeOptimized -no_psir
+    stamp "routed"
+    write_checkpoint -force [dict get $params out_dcp]
+    write_edif -force [file rootname [dict get $params out_dcp]].edf
+    return [dict create cells [llength [get_cells -hierarchical -filter {IS_PRIMITIVE && IS_PLACED}]]]
+}
+
+proc cmd_outside {params} {
+    load_device_and_wait "the array was not built"
+    set clock [dict get $params clock]
+    open_checkpoint [dict get $params array_dcp]
+    stamp "opened"
+    if {[llength [get_clocks -quiet $clock]] == 0} {
+        create_clock -name $clock -period $::PERIOD [get_ports $clock]
+    }
+    set unplaced [llength [get_cells -quiet -hierarchical -filter {IS_PRIMITIVE && !IS_PLACED && REF_NAME != GND && REF_NAME != VCC}]]
+    lock_design -level placement
+    set routed [get_nets -quiet -hierarchical -filter {TYPE == SIGNAL && ROUTE_STATUS == ROUTED}]
+    if {[llength $routed] > 0} { set_property IS_ROUTE_FIXED 1 $routed }
+    # The copies' rectangles are closed to the new logic: placed on a free site inside one, a cell
+    # can find the copy's fixed routes on the wires into its pins (run64: unroutable pins, and the
+    # router still going after 10 minutes).
+    foreach line [split [string trim [read_file [dict get $params copy_pblocks]]] \n] {
+        lassign $line name ranges
+        set pb [create_pblock pb_$name]
+        resize_pblock $pb -add $ranges
+        add_cells_to_pblock $pb [get_cells $name]
+        set_property EXCLUDE_PLACEMENT 1 $pb
+    }
+    stamp "locked"
+    # No opt_design: it may rewrite logic inside the locked copies.
+    place_design -directive RuntimeOptimized
+    stamp "placed"
+    # -preserve keeps the routes RapidWright made that are not locked (the constants, and nets
+    # that also reach the new logic): 231 s against 327 on run66's array.
+    # -no_psir skips the router's own physical synthesis, which tried to fix timing after routing
+    # (run71: 3.7 of the 8 minutes); speed comes first and Fmax is only reported.
+    route_design -directive RuntimeOptimized -preserve -no_psir
+    stamp "routed"
+    write_checkpoint -force [dict get $params out_dcp]
+    return [dict create placed $unplaced errors [route_errors]]
+}
+
 # Times the array RapidWright routed, without changing it. This is outside the compile time:
 # Vivado only measures what the flow produced.
 proc cmd_timing {params} {
@@ -193,9 +379,12 @@ proc cmd_timing {params} {
     }
     # The port flops only give the router real endpoints. The flat run has no such flops and
     # its ports are untimed, so excluding these paths compares the same logic.
-    set port_flops [get_cells -hierarchical -filter {NAME =~ *_rw_inline_flop}]
-    set_false_path -from $port_flops
-    set_false_path -to $port_flops
+    # (A design with logic around the copies has none: Vivado routed its ports.)
+    set port_flops [get_cells -quiet -hierarchical -filter {NAME =~ *_rw_inline_flop}]
+    if {[llength $port_flops] > 0} {
+        set_false_path -from $port_flops
+        set_false_path -to $port_flops
+    }
     set result [measure]
     dict set result port_flops [llength $port_flops]
     report_route_status -file route_status.rpt
@@ -206,7 +395,7 @@ proc cmd_timing {params} {
 
 # A general Vivado run with default directives and no PBlocks. The clock comes from synthesis.
 proc cmd_flat {params} {
-    set args [list -top $::TOP -part $::PART -mode out_of_context -max_dsp -1]
+    set args [list -top $::TOP -part $::PART -mode out_of_context -max_dsp -1 {*}[source_args]]
     foreach g $::GENERICS { lappend args -generic $g }
     read_sources [dict get $params sources]
     synth_design {*}$args
@@ -215,7 +404,8 @@ proc cmd_flat {params} {
     create_clock -name [get_property NAME $clock] -period $::PERIOD $clock
     set_property HD.CLK_SRC $::CLK_SRC $clock
     opt_design
-    place_design
+    # Extra place_design options for designs that crash the default (--flat-place in run.py).
+    place_design {*}[expr {[dict exists $params place_args] ? [dict get $params place_args] : {}}]
     route_design
     set seconds [expr {[clock seconds] - $::STARTED}]
     write_checkpoint -force [dict get $params flat_dcp]
@@ -235,7 +425,8 @@ proc write_result {path result} {
 
 lassign $argv command params_path result_path
 set params [read_file $params_path]
-foreach {global key} {PART part TOP top PERIOD period GENERICS generics CLK_SRC clk_src} {
+foreach {global key} {PART part TOP top PERIOD period GENERICS generics CLK_SRC clk_src
+                      INCLUDE_DIRS include_dirs DEFINES defines} {
     set ::$global [expr {[dict exists $params $key] ? [dict get $params $key] : ""}]
 }
 cd [dict get $params work_dir]
