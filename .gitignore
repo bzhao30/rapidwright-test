@@ -1,0 +1,9 @@
+build/
+results/
+.Xil/
+hdl/sim/build_*/
+scripts/__pycache__/
+vivado*.log
+vivado*.jou
+vivado*.str
+hs_err_pid*.log
