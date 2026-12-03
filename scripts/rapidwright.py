@@ -1,22 +1,5 @@
-# The RapidWright steps of the flow. run.py runs them all in one JVM with serve, below; each
-# can also run as its own Jython call:
-#
-#   rapidwright.py serve <queue dir>
-#   rapidwright.py group <top.edf> <unit.edf> <unit cell> <unit grid> <block.dcp> <top_blackbox.dcp> <info.txt>
-#                        <side map> <blocks.txt> <block rows> <block cols> <clock period>
-#                        <copy grid rows> <copy grid cols> (0 0 keeps the unit grid's layout)
-#                  (prefill, the first four arguments, and group_rest, the others, split it in two for serve)
-#   rapidwright.py harness add <in.dcp> <out.dcp> <clock> <pblock ranges> <side map>
-#                  (harness remove <in.dcp> <out.dcp> <clock> <pblock ranges> runs inside array)
-#   rapidwright.py array <block_routed_flops.dcp> <block_routed.dcp> <clock> <pblock ranges> <top_blackbox.dcp>
-#                        <side map> <blocks.txt> <placement.txt> <copy_pblocks.txt> <grid.json> <out.dcp> <clock period>
-#                        <cells around the copies, which Vivado places and routes afterwards> <block's port flop slack, ns>
-#   rapidwright.py shell <top_blackbox.dcp> <TOP.edf> <clock> <part> <plan.json> <blocks.txt> <shell_pblocks.txt>
-#   rapidwright.py unshell <shell.dcp> <top_shell.dcp> <top_blackbox.dcp>
-#                  (the experimental parallel placement of the logic around the copies, run.py --outside parallel)
-#   rapidwright.py check <candidates.json> <out.json>
-#   rapidwright.py preload <part>   (builds what check needs, ahead of it)
-#   rapidwright.py fabric <part> [clock region]
+# The RapidWright steps of the flow, run by run.py in one JVM (rapidwright.py serve <queue dir>),
+# so the device loads once. Each step's arguments are listed where run.py sends it.
 
 import json
 import os
@@ -24,15 +7,16 @@ import re
 import sys
 import time
 
-from com.xilinx.rapidwright.design import ClockTools, Design, DesignTools, Module, Net, NetTools, NetType, Unisim
+from com.xilinx.rapidwright.design import ClockTools, Design, DesignTools, Module, Net, NetTools
 from com.xilinx.rapidwright.design.blocks import PBlock
 from com.xilinx.rapidwright.design.tools import ArrayBuilder, ArrayBuilderConfig, InlineFlopTools
 from com.xilinx.rapidwright.edif import EDIFCell, EDIFCellInst, EDIFDirection, EDIFHierNet, EDIFTools
 from com.xilinx.rapidwright.device import IntentCode, Node
 from com.xilinx.rapidwright.rwroute import PartialRouter, RouteNodeGraph, RWRoute, RWRouteConfig
 from com.xilinx.rapidwright.tests import CodePerfTracker
-from java.lang import Throwable
+from java.lang import Boolean, Throwable
 from java.util import ArrayList, HashSet
+from java.util.function import Function
 
 
 class FastRouter(PartialRouter):
@@ -41,9 +25,24 @@ class FastRouter(PartialRouter):
     CVA6 copies, whatever the call routed. Vivado's route status in the timing step checks the
     same thing once, and separate_conflicts checks the nets between copies."""
     blocked = ()
+    clock_root = None
 
     def checkPIPsUsage(self):
         pass
+
+    def routeGlobalClkNets(self):
+        if not self.clock_root:
+            return self.super__routeGlobalClkNets()
+        graph = ROUTING_GRAPH.get(self)
+        for clk in CLK_NETS.get(self):
+            # As RWRoute.routeGlobalClkNet: its pins were preserved for it until now.
+            for pin in clk.getPins():
+                UNPRESERVE.invoke(graph, [pin.getConnectedNode()])
+            clk.unroute()
+            route_clock_from(DESIGN.get(self), clk.getName(), self.clock_root, RouterStatus(self, clk))
+            PRESERVE_NET.invoke(self, [clk, False])
+            if clk.hasPIPs():
+                clk.getSource().setRouted(True)
 
     def run(self):
         self.preprocess()
@@ -60,6 +59,31 @@ ROUTING_GRAPH = RWRoute.getDeclaredField("routingGraph")
 ROUTING_GRAPH.setAccessible(True)
 PRESERVE = RouteNodeGraph.getDeclaredMethod("preserve", [Node, Net])
 PRESERVE.setAccessible(True)
+UNPRESERVE = RouteNodeGraph.getDeclaredMethod("unpreserve", [Node])
+CLK_NETS = RWRoute.getDeclaredField("clkNets")
+DESIGN = RWRoute.getDeclaredField("design")
+DESIGN.setAccessible(True)
+CLK_NETS.setAccessible(True)
+PRESERVE_NET = RWRoute.getDeclaredMethod("preserveNet", [Net, Boolean.TYPE])
+PRESERVE_NET.setAccessible(True)
+NODE_STATUS = RWRoute.getDeclaredMethod("getGlobalRoutingNodeStatus", [Net, Node])
+NODE_STATUS.setAccessible(True)
+
+
+class RouterStatus(Function):
+    """RWRoute's own view of a node for a clock: free, already this clock's, or another net's (the
+    copies' routes, preserved)."""
+    def __init__(self, router, clk):
+        self.router, self.clk = router, clk
+
+    def apply(self, node):
+        return NODE_STATUS.invoke(self.router, [self.clk, node])
+
+
+# The array's clock root (clock_root), once the array step knows it: every RWRoute call routes the
+# clock from it. Later partial routes route the clock again too (run110: in the main route and
+# again with the detours), and those used RWRoute's own root, so run113 and run115 ended with it.
+ARRAY_CLOCK_ROOT = [None]
 
 
 def rwroute(design, args, pins, soft_preserve, blocked=()):
@@ -70,7 +94,37 @@ def rwroute(design, args, pins, soft_preserve, blocked=()):
         pins = PartialRouter.getUnroutedPins(design)
     router = FastRouter(design, RWRouteConfig(args), pins, soft_preserve)
     router.blocked = blocked
+    router.clock_root = ARRAY_CLOCK_ROOT[0]
     router.run()
+
+
+# The boxes the repair passes route in: ArrayBuilder's own (3 columns, 15 rows around each
+# connection, fixed), or a wide one, which reached what that box could not (run45: 80 SLR crossings).
+FIXED_BOX = ["--fixBoundingBox"]
+WIDE_BOX = ["--boundingBoxExtensionX", "12", "--boundingBoxExtensionY", "120"]
+
+
+def reroute(design, pins, box, soft=False, blocked=()):
+    """Routes the pins again in the box, non-timing-driven (RWRoute has no Versal timing model).
+    soft lets the call move other nets' routes aside and route those again."""
+    if pins:
+        rwroute(design, box + ["--useUTurnNodes", "--nonTimingDriven", "--maxIterations", "30"], pins, soft, blocked)
+
+
+def route_again(design, nets, box, blocked=()):
+    """Unroutes the nets and routes them in the box; what stays open gets a last pass in the wide
+    box, allowed to move other routes. Returns the pins still open."""
+    pins = []
+    for net in nets:
+        net.unroute()
+        pins += list(net.getSinkPins())
+    reroute(design, pins, box, blocked=blocked)
+    for net in nets:
+        DesignTools.updatePinsIsRouted(net)
+    reroute(design, [p for p in pins if not p.isRouted()], WIDE_BOX, soft=True)
+    for net in nets:
+        DesignTools.updatePinsIsRouted(net)
+    return [p for p in pins if not p.isRouted()]
 
 
 # A checkpoint Vivado writes has an encrypted netlist, and RapidWright decrypts it by running
@@ -183,7 +237,7 @@ def grouping(top_edf, unit_edf, unit_cell, grid_path):
             die("unit %s (%s) differs from unit (0, 0)" % (inst.getName(), inst.getCellType().getName()))
 
     unit_at = dict((inst.getName(), key) for key, inst in units.items())
-    rest = yield
+    rest = yield  # group_rest sends the rest of the arguments
     block_dcp, top_dcp, info_path, side_map_path, blocks_path = rest[0:5]
     block_rows, block_cols, period = int(rest[5]), int(rest[6]), rest[7]
     free_rows, free_cols = int(rest[8]), int(rest[9])
@@ -383,6 +437,9 @@ def grouping(top_edf, unit_edf, unit_cell, grid_path):
     yield
 
 
+#   prefill <top.edf> <unit.edf> <unit cell> <unit grid>
+#   group_rest <block.dcp> <top_blackbox.dcp> <info.txt> <side map> <blocks.txt> <block rows> <block cols>
+#              <clock period> <copy grid rows> <copy grid cols> (0 0 keeps the unit grid's layout)
 _prefilled = []
 
 
@@ -397,11 +454,7 @@ def group_rest(args):
     _prefilled.pop().send(args)
 
 
-def group(args):
-    prefill(args[0:4])
-    group_rest(args[4:])
-
-
+# harness add <in.dcp> <out.dcp> <clock> <pblock ranges> <side map>; harness remove runs inside array.
 # Adds or removes temporary flops on a block's ports, the same way PerformanceExplorer does
 # with its ensureExternalRoutability option and a side file. Out of context, a port has no
 # driver or load for Vivado to route to, so without the flops those nets stay open. They also
@@ -461,8 +514,10 @@ def harness(args):
 # regions, so array() places the copies itself.
 
 HARD_SITES = (("DSP", "DSP_X"), ("BRAM", "RAMB36_X"), ("URAM", "URAM288_X"))
+# Nets of the block that may be unrouted and left to ArrayBuilder (harness remove, place).
 MAX_UNCONTAINED = 64
-# The longest vertical wire in a Versal INT tile spans 12 rows (NN12/SS12).
+# Slice rows a PBlock keeps from the top and bottom of its SLR: the longest vertical wire in a
+# Versal INT tile spans 12 rows (NN12/SS12). check reports it to run.py as edge_rows_needed.
 EDGE_ROWS = 12
 
 
@@ -741,7 +796,8 @@ def geometry(part):
 
 
 def preload(args):
-    geometry(args[0])
+    geo = geometry(args[0])
+    spine_reaches(geo.device, 1, 1, 1)  # builds the clock spine lookup ahead of check
 
 
 # Geometry for each candidate.
@@ -755,6 +811,7 @@ def check(args):
     for cand in candidates:
         rect = parse_rect(cand["rect"])
         info = geo.describe(rect)
+        info["edge_rows_needed"] = EDGE_ROWS
         # A rectangle may span clock regions (a processor core is larger than one), but not SLRs.
         if info["missing"] or len(info["slrs"]) != 1:
             info["positions"] = 0
@@ -775,8 +832,128 @@ def check(args):
             under = [sum(n for x, n in geo.slls().get(s, {}).items() if x is not None and x_lo <= x <= x_hi)
                      for s in slrs[:-1]]
             grid["slls"] = min(under) if under else None
+            grid["clock_root"] = clock_root(geo.device, rect, grid, info)
         results[cand["id"]] = info
     write_json(args[1], results)
+
+
+def clock_root(device, rect, grid, info):
+    """The clock root for the block and the array: the first odd clock region column (Versal
+    vertical spines are only in odd ones) beyond the copies whose spine reaches every row they use,
+    right of them first, in the block's row.
+    - The clock reaches a region later the farther it is from the root's column, about 0.35 ns
+      per region. With RWRoute's own root at the copies' center, copies on either side saw opposite
+      skew, which the block never saw (runs 99-110). With the root beyond every copy, each copy
+      sees the same skew, and flow.tcl routes the block's clock from the same root.
+    - Not in a copy's column: a region in the root column skips the horizontal hop.
+    - The spine is checked because X9's does not cross the SLR1/SLR2 boundary (run114)."""
+    def region(x, y):
+        site = device.getSite("SLICE_X%dY%d" % (x, y))
+        return None if site is None else site.getTile().getClockRegion()
+    def column(x):
+        for y in range(grid["ys"][0], grid["ys"][0] + rect[3] - rect[1] + 1):
+            if region(x, y) is not None:
+                return region(x, y).getInstanceX()
+        die("no slice in column %d of the copy grid" % x)
+    rows = set()
+    for y0 in grid["ys"]:
+        for y in (y0, y0 + rect[3] - rect[1]):
+            cr = region(grid["xs"][0], y) or region(grid["xs"][-1] + rect[2] - rect[0], y)
+            if cr is not None:
+                rows.add(cr.getInstanceY())
+    lo, hi = min(rows), max(rows)
+    left, right = column(grid["xs"][0]), column(grid["xs"][-1] + rect[2] - rect[0])
+    candidates = [right + 1 + right % 2, left - 1 - left % 2, right + 1 - right % 2]
+    col = next((c for c in candidates if c >= 0 and spine_reaches(device, c, lo, hi)), None)
+    if col is None:
+        return None
+    row = min(int(r.split("Y")[1]) for r in info["clock_regions"])
+    return "X%dY%d" % (col, row)
+
+
+_vroutes = {}
+
+
+def spine_reaches(device, col, lo, hi):
+    """Whether a clock rooted in column col (at the row RWRoute's Versal clock routing would pick)
+    reaches the vertical distribution of every row from lo to hi, through clock wires only."""
+    from com.xilinx.rapidwright.router import VersalClockRouting
+    from java.util import ArrayDeque
+    if not _vroutes:
+        for tile in device.getAllTiles():
+            cr = tile.getClockRegion()
+            if cr is None or "CLK" not in str(tile.getTileTypeEnum()):
+                continue
+            for w in range(tile.getWireCount()):
+                if tile.getWireIntentCode(w) == IntentCode.NODE_GLOBAL_VROUTE:
+                    node = Node.getNode(tile, w)
+                    if node is not None:
+                        _vroutes.setdefault((cr.getInstanceX(), cr.getInstanceY()), []).append(node)
+    root = VersalClockRouting.getPreferredClockRootYCoord(device, lo, hi)
+    root = (lo + hi) // 2 if root is None else root
+    spine = set([IntentCode.NODE_GLOBAL_VDISTR, IntentCode.NODE_GLOBAL_VDISTR_LVL1, IntentCode.NODE_GLOBAL_VDISTR_LVL2,
+                 IntentCode.NODE_GLOBAL_VDISTR_LVL21, IntentCode.NODE_GLOBAL_VDISTR_LVL3,
+                 IntentCode.NODE_GLOBAL_VDISTR_SHARED, IntentCode.NODE_GLOBAL_GCLK, IntentCode.NODE_GLOBAL_VROUTE])
+    queue, seen, reached = ArrayDeque(), HashSet(), set()
+    for node in _vroutes.get((col, root), []):
+        queue.add(node)
+        seen.add(node)
+    while not queue.isEmpty():
+        node = queue.poll()
+        cr = node.getTile().getClockRegion()
+        if cr is not None and cr.getInstanceX() == col and node.getIntentCode() == IntentCode.NODE_GLOBAL_VDISTR:
+            reached.add(cr.getInstanceY())
+        for down in node.getAllDownhillNodes():
+            if down.getIntentCode() in spine and seen.add(down):
+                queue.add(down)
+    return all(r in reached for r in range(lo, hi + 1))
+
+
+def route_clock_from(design, clock, root, status):
+    """Routes the copies' clock as RWRoute's Versal clock routing does (GlobalSignalRouting
+    symmetricClockRoutingVersal), but from the root column clock_root chose for the block, not
+    the copies' center. FastRouter calls it in place of RWRoute's own, with RWRoute's node status:
+    marking every node free let the clock's last hops take CNODEs of the copies' reset and
+    enable routes (967 conflicts)."""
+    from com.xilinx.rapidwright.router import VersalClockRouting
+    clk = design.getNet(clock)
+    device = design.getDevice()
+    lcbs = VersalClockRouting.routeLCBsToSinks(clk, status)
+    regions = HashSet()
+    for node in lcbs.keySet():
+        regions.add(node.getTile().getClockRegion())
+    ys = [cr.getInstanceY() for cr in regions]
+    col = int(re.match(r"X(\d+)", root).group(1))
+    row = VersalClockRouting.getPreferredClockRootYCoord(clk, device, min(ys), max(ys))
+    if row is None:
+        row = (min(ys) + max(ys)) // 2
+    root_cr = device.getClockRegion(row, col)
+    start = VersalClockRouting.routeBUFGToNearestRoutingTrack(clk, status)
+    hroute = VersalClockRouting.routeToCentroid(clk, start, root_cr, True, status, HashSet())
+    if hroute is None:
+        die("no clock route from %s to the root %s" % (start, root_cr))
+    vroute = VersalClockRouting.routeToCentroid(clk, hroute, root_cr, hroute.getTile().getClockRegion().getRow() == root_cr.getRow(),
+                                                status, HashSet())
+    if vroute is None:
+        die("no vertical clock route at the root %s" % root_cr)
+    clk.getLogicalNet().addProperty("CLOCK_ROOT", "%s:%s" % (root_cr, vroute))
+    clk.getLogicalNet().addProperty("CLOCK_VTREE_TYPE", "balanced")
+    lines = VersalClockRouting.routeToHorizontalDistributionLines(clk, vroute, regions, False, status)
+    VersalClockRouting.routeDistributionToLCBs(clk, lines, lcbs, status)
+    clk.setPIPs(ArrayList(HashSet(clk.getPIPs())))
+    reached = HashSet()
+    for pip in clk.getPIPs():
+        reached.add(pip.getEndNode())
+        reached.add(pip.getStartNode())
+    missed = 0
+    for pin in clk.getPins():
+        if not pin.isOutPin():
+            if reached.contains(pin.getConnectedNode()):
+                pin.setRouted(True)
+            else:
+                missed += 1
+    print("CLOCK_ROOT %s (asked for column %d): %d PIPs, %d regions, %d pins not reached" % (
+        root_cr, col, clk.getPIPs().size(), regions.size(), missed))
 
 
 # Describes the device for whoever chooses PBlocks.
@@ -949,11 +1126,14 @@ def place(args):
     print("Grid X%s Y%s" % (xs, ys))
 
 
-# Everything after the block run, in one JVM so the device loads once: removes the port flops,
-# writes the copy placement, then has ArrayBuilder stamp the copies and RWRoute route them, and
-# reroutes any net RWRoute gave up on.
+# Everything after the block run: removes the port flops, writes the copy placement, then has
+# ArrayBuilder stamp the copies and RWRoute route them, and repairs what RWRoute left.
+#   array <block_routed_flops.dcp> <block_routed.dcp> <clock> <pblock ranges> <top_blackbox.dcp> <side map>
+#         <blocks.txt> <placement.txt> <copy_pblocks.txt> <grid.json> <out.dcp> <clock period>
+#         <cells around the copies> <block's port flop slack, ns> <clock root region, or -> <clock buffer site>
 def array(args):
-    flops_dcp, block_dcp, clock, ranges, top_dcp, side_map, blocks, placement, pblocks, grid, out_dcp, period, outside, port_slack = args
+    (flops_dcp, block_dcp, clock, ranges, top_dcp, side_map, blocks, placement, pblocks, grid, out_dcp, period,
+     outside, port_slack, root, clk_src) = args
     harness(["remove", flops_dcp, block_dcp, clock, ranges])
     place([block_dcp, top_dcp, blocks, placement, ranges, pblocks, grid])
     # ArrayBuilder.main, with the repairs below before the checkpoint is written. With logic around
@@ -972,7 +1152,7 @@ def array(args):
     tracker.start("Init")
     builder = ArrayBuilder(config, tracker)
     private(builder, "initializeArrayBuilder")
-    stitch = create_array(builder, config, placement)
+    stitch = create_array(builder, config, placement, root if root != "-" else None, clk_src)
     tracker.stop().start("Reroute abandoned nets")
     reroute_abandoned(builder.getArray(), routed)
     if routed:
@@ -991,7 +1171,8 @@ def array(args):
         # VDISTR at the SLR0/SLR1 boundary, after trimming right after the clock was routed).
         clk = design.getNet(clock)
         if clk is not None and clk.hasPIPs():
-            print("CLOCK_ROUTE %d PIPs, %d leading nowhere removed" % (clk.getPIPs().size(), trim_dangling(clk)))
+            print("CLOCK_ROUTE %d PIPs, %d leading nowhere removed, root %s" % (
+                clk.getPIPs().size(), trim_dangling(clk), clk.getLogicalNet().getPropertiesMap().get("CLOCK_ROOT")))
     tracker.stop().start("Write DCP")
     builder.getArray().writeCheckpoint(out_dcp)
     tracker.stop().printSummary()
@@ -1004,7 +1185,7 @@ def private(builder, name):
     return method.invoke(builder, [])
 
 
-def create_array(builder, config, placement):
+def create_array(builder, config, placement, root, clk_src):
     """ArrayBuilder.createArray, except that the copies are placed here: its own placement from a
     file rejects a copy that spans two clock regions, and a processor core needs two."""
     private(builder, "prepareArrayForPlacement")
@@ -1041,17 +1222,13 @@ def create_array(builder, config, placement):
     array.flattenDesign()
     if config.isOutOfContext():
         private(builder, "createFlopHarnessForArray")
-    if os.environ.get("ARRAY_UNROUTED_DCP"):
-        # Debugging: the placed array as RWRoute receives it.
-        array.writeCheckpoint(os.environ["ARRAY_UNROUTED_DCP"])
-        if os.environ.get("ARRAY_STOP_BEFORE_ROUTE"):
-            return stitch
     if config.isRouteDesign():
         # ArrayBuilder.routeArray, in one call with the clock and the carry LUTs' constant pins
         # (each RWRoute call costs ~10 s on 21 CVA6 copies even with FastRouter).
-        add_clock_buffer(array, config.getTopClockName())
+        add_clock_buffer(array, config.getTopClockName(), clk_src)
         start = time.time()
         pins = constant_pins(array)
+        ARRAY_CLOCK_ROOT[0] = root
         rwroute(array, ["--fixBoundingBox", "--useUTurnNodes", "--nonTimingDriven"], None, False)
         report_constant_pins(pins, start)
     else:
@@ -1060,16 +1237,10 @@ def create_array(builder, config, placement):
     return stitch
 
 
-# Where Vivado puts the clock buffer of an out-of-context design (run.py CLK_SRC, the flat run's
-# HD.CLK_SRC), so both flows time the same clock tree.
-CLK_SRC = "BUFGCE_X2Y0"
-
-
-def add_clock_buffer(design, clock):
-    """Drives the copies' clock from a BUFGCE, as Vivado does out of context. ArrayBuilder removes the
-    block's buffer and adds one only to an array without a top design, so the clock ran from the
-    port to every flop unrouted and Vivado timed it as ideal, with 0.6 ns of jitter (runs up to
-    run98). RWRoute routes a net from a BUFGCE with the clock network."""
+def add_clock_buffer(design, clock, clk_src):
+    """Drives the copies' clock from a BUFGCE at clk_src (run.py CLK_SRC, the flat run's
+    HD.CLK_SRC), so both flows time the same clock tree. ArrayBuilder adds one only to an array
+    without a top design, so the clock was unrouted and timed as ideal (runs up to run98)."""
     top = design.getNetlist().getTopCell()
     logical, port = top.getNet(clock), top.getPort(clock)
     if logical is None or port is None:
@@ -1080,10 +1251,10 @@ def add_clock_buffer(design, clock):
             logical.removePortInst(pi)
     clock_in = top.createNet(clock + "_in")
     clock_in.createPortInst(port)
-    bufg = ArrayBuilder.createBUFGCE(design, top, clock + "_bufgce", design.getDevice().getSite(CLK_SRC))
+    bufg = ArrayBuilder.createBUFGCE(design, top, clock + "_bufgce", design.getDevice().getSite(clk_src))
     clock_in.createPortInst("I", bufg)
     design.getNet(clock).connect(bufg, "O")
-    print("CLOCK_BUFFER %s at %s" % (bufg.getName(), CLK_SRC))
+    print("CLOCK_BUFFER %s at %s" % (bufg.getName(), clk_src))
 
 
 def trim_dangling(net):
@@ -1167,54 +1338,30 @@ def report_constant_pins(pins, start):
                                                           ", e.g. " + ", ".join(str(p) for p in left[:3]) if left else ""))
 
 
-# RWRoute (run by ArrayBuilder with a fixed box of 3 columns and 15 rows around each connection)
-# gives up on a connection it cannot reach inside the box. In run45 that was 80 SLR crossings
-# between copies 32 rows apart. Their nets also keep a stub of the block's input routing that does
-# not connect to the new source, and RWRoute never enters another part of a net's own routing, so
-# a bigger box alone does not help. Each such net is unrouted and routed again in a wider box.
-#
-# With logic around the copies, Vivado routes the array and nothing is rerouted here. (On run66,
-# before that, rst could not reach the reset pins of some copies, and rerouting it here took 17
-# minutes and still left 148 pins.) The reroute stops after 30 iterations.
-def reroute_abandoned(design, reroute):
-    if not reroute:
+# Repairs after ArrayBuilder's route, in order. Each routes again only the nets it picks.
+
+def reroute_abandoned(design, routed):
+    """RWRoute gives up on a connection it cannot reach inside ArrayBuilder's fixed box (run45: 80
+    SLR crossings between copies 32 rows apart), and the net keeps a stub of the block's routing
+    that RWRoute will not enter, so a bigger box alone does not help. Each such net is unrouted and
+    routed again in the wide box. With logic around the copies, Vivado routes the array instead."""
+    if not routed:
         print("REROUTE 0 nets: Vivado routes the array")
         print("REROUTE_LEFT 0 0.0")
         return
     start = time.time()
     # RWRoute has just set every pin's routed flag, so they are read as they are.
     nets = dict((p.getNet().getName(), p.getNet()) for p in PartialRouter.getUnroutedPins(design)
-                if not p.getNet().isStaticNet() and not p.getNet().isClockNet())
+                if not p.getNet().isStaticNet() and not p.getNet().isClockNet()).values()
     print("REROUTE %d nets" % len(nets))
-    pins = []
-    for net in nets.values():
-        net.unroute()
-        pins += list(net.getSinkPins())
-    if pins:
-        rwroute(design, [
-            "--boundingBoxExtensionX", "12", "--boundingBoxExtensionY", "120", "--useUTurnNodes",
-            "--nonTimingDriven", "--maxIterations", "30"], pins, False)
-    left = sum(DesignTools.updatePinsIsRouted(net) for net in nets.values())
-    if left:
-        # A last pass for what is still open (run88: 2 mesh pins of 20 nets), which may move other
-        # nets' routes out of the way (soft preserve) and route those again.
-        pins = [p for net in nets.values() for p in net.getSinkPins() if not p.isRouted()]
-        print("REROUTE %d pins again, allowed to move other routes" % len(pins))
-        rwroute(design, [
-            "--boundingBoxExtensionX", "12", "--boundingBoxExtensionY", "120", "--useUTurnNodes",
-            "--nonTimingDriven", "--maxIterations", "30"], pins, True)
-        DesignTools.updatePinsIsRouted(design)
-        left = len([p for p in PartialRouter.getUnroutedPins(design)
-                    if not p.getNet().isStaticNet() and not p.getNet().isClockNet()])
-    print("REROUTE_LEFT %d %.1f" % (left, time.time() - start))
+    left = route_again(design, nets, WIDE_BOX)
+    print("REROUTE_LEFT %d %.1f" % (len(left), time.time() - start))
 
 
 def straighten_detours(design, nets):
-    """Routes again the stitching nets whose route is far longer than the rest: RWRoute does not
-    route by timing on Versal, and a net rerouted in a wide box can wander (run93: 472 PIPs and 11
-    passes through SLL tiles for one mesh bit across an SLR, 17.9 ns, against 27 PIPs for its
-    neighbor; Fmax 54 MHz). They are routed together in ArrayBuilder's box (one RWRoute call: each
-    call checks every net of the array), and what that box cannot reach goes back to the wide one."""
+    """Routes again, in ArrayBuilder's box, the stitching nets whose route is far longer than the
+    rest: a net rerouted in the wide box can wander (run93: 472 PIPs and 11 SLL passes for one mesh
+    bit, against 27 for its neighbor; Fmax 54 MHz)."""
     start = time.time()
     counts = sorted(n.getPIPs().size() for n in nets if n.hasPIPs())
     if not counts:
@@ -1223,34 +1370,19 @@ def straighten_detours(design, nets):
     limit = max(60, 4 * median)
     long_nets = [n for n in nets if n.getPIPs().size() > limit]
     before = dict((n.getName(), n.getPIPs().size()) for n in long_nets)
-    pins = []
-    for net in long_nets:
-        net.unroute()
-        pins += list(net.getSinkPins())
-    if pins:
-        rwroute(design, [
-            "--fixBoundingBox", "--useUTurnNodes", "--nonTimingDriven", "--maxIterations", "30"], pins, False)
-        open_pins = []
-        for net in long_nets:
-            DesignTools.updatePinsIsRouted(net)
-            open_pins += [p for p in net.getSinkPins() if not p.isRouted()]
-        if open_pins:
-            rwroute(design, [
-                "--boundingBoxExtensionX", "12", "--boundingBoxExtensionY", "120", "--useUTurnNodes",
-                "--nonTimingDriven", "--maxIterations", "30"], open_pins, True)
+    if long_nets:
+        route_again(design, long_nets, FIXED_BOX)
     shorter = len([n for n in long_nets if n.getPIPs().size() < before[n.getName()]])
     print("DETOURS %d stitching nets over %d PIPs (median %d), %d shorter, %.1f s" % (
         len(long_nets), limit, median, shorter, time.time() - start))
 
 
 # Short SLR crossings between copies fail hold: copies in adjacent rows across an SLR boundary
-# (no gap row between them) are joined by a 15-25 PIP route over one SLL, 0.5-0.9 ns, and the
-# clock reaches the two sides up to 0.45 ns apart (run99: 75 endpoints, worst -0.163 ns). Their
-# setup slack is several ns, so they are routed again with the SLLs near the one each used taken
-# away, which moves the crossing up to CROSSING_ROWS rows and lengthens both ends (offline on
-# run101 with 15 rows: 78 endpoints to 6, worst -0.028 ns, setup unchanged).
-# Only when the block's port flops leave CROSSING_SLACK ns of setup slack: systolic64's crossings
-# are its critical paths at 1.8 ns, where CVA6's mesh links leave 5 ns or more.
+# are joined by a 15-25 PIP route over one SLL, 0.5-0.9 ns, and the clock reaches the two sides
+# up to 0.45 ns apart (run99: 75 endpoints, worst -0.163 ns). They are routed again with the SLLs
+# near the one each used taken away, which lengthens them (run101: 78 endpoints to 6). Only when
+# the block's port flops leave CROSSING_SLACK ns of setup slack: systolic64's crossings are its
+# critical paths, where CVA6's mesh links leave 5 ns or more.
 CROSSING_PIPS, CROSSING_ROWS, CROSSING_COLS, CROSSING_SLACK = 30, 20, 6, 1.0
 
 
@@ -1270,13 +1402,10 @@ def lengthen_crossings(design, nets, port_slack):
     if not short:
         print("CROSSINGS 0 short SLR crossings")
         return
-    blocked, near = HashSet(), set()
-    for net, tiles in short:
-        for t in tiles:
-            near.add((t.getTileXCoordinate(), t.getTileYCoordinate()))
+    near = set((t.getTileXCoordinate(), t.getTileYCoordinate()) for _, tiles in short for t in tiles)
     around = set((x + dx, y + dy) for x, y in near for dx in range(-CROSSING_COLS, CROSSING_COLS + 1)
                  for dy in range(-CROSSING_ROWS, CROSSING_ROWS + 1))
-    ubumps = {}  # wire indices of the UBUMP wires, by tile type
+    blocked, ubumps = HashSet(), {}  # ubumps: the UBUMP wire indices, by tile type
     for x, y in around:
         tile = device.getTile("SLL_X%dY%d" % (x, y))
         if tile is None:
@@ -1289,77 +1418,55 @@ def lengthen_crossings(design, nets, port_slack):
             if node is not None:
                 blocked.add(node)
     before = sum(n.getPIPs().size() for n, _ in short)
-    pins = []
-    for net, _ in short:
-        net.unroute()
-        pins += list(net.getSinkPins())
-    # The reroute's wide box (216 s for 596 nets on run103). A box just past the blocked SLLs was
-    # far slower: the nets crowd the few SLLs left in it (778 s, 124 pins short again, run106).
-    rwroute(design, ["--useUTurnNodes", "--nonTimingDriven", "--boundingBoxExtensionX", "12",
-                     "--boundingBoxExtensionY", "120", "--maxIterations", "30"], pins, False, list(blocked))
-    left = [p for p in pins if not p.isRouted()]
-    if left:
-        # What cannot go around keeps a short crossing rather than none.
-        rwroute(design, ["--useUTurnNodes", "--nonTimingDriven", "--boundingBoxExtensionX", "12",
-                         "--boundingBoxExtensionY", "120", "--maxIterations", "30"], left, True)
-    print("CROSSINGS %d short SLR crossings lengthened, %.1f to %.1f PIPs each, %d pins on a short one again, %.1f s" % (
+    # In the wide box: one just past the blocked SLLs crowded the few left (778 s, run106).
+    # What cannot go around keeps a short crossing rather than none.
+    left = route_again(design, [n for n, _ in short], WIDE_BOX, list(blocked))
+    print("CROSSINGS %d short SLR crossings lengthened, %.1f to %.1f PIPs each, %d pins left open, %.1f s" % (
         len(short), before / float(len(short)), sum(n.getPIPs().size() for n, _ in short) / float(len(short)),
         len(left), time.time() - start))
 
 
 def finish_constants(design, block):
-    """Handles the constant pins RWRoute's static router gave up on ("Failed to route GLOBAL_LOGIC0
-    pin"). A pin the block, as Vivado implemented it, does not have is one Vivado ties inside the
-    site: it is removed (17 on run97). The others are routed again, allowed to move other routes
-    aside."""
+    """Handles the constant pins RWRoute's static router gave up on. A pin the block, as Vivado
+    implemented it, does not have is one Vivado ties inside the site: it is removed (17 on run97).
+    The others are routed again, allowed to move other routes aside. What is still open stays open
+    (run94: a RAM32M16's RAMH/I, which Vivado drove from a LUT ArrayBuilder removes)."""
     start = time.time()
     pins = []
     for net in (design.getVccNet(), design.getGndNet()):
         DesignTools.updatePinsIsRouted(net)
         pins += [p for p in net.getPins() if not p.isOutPin() and not p.isRouted()]
-    tied = []
+    tied = set()
     for pin in pins:
         names = [c.getName() for c in pin.getSiteInst().getCells() if "/" in c.getName()]
         cell = block.getCell(names[0].split("/", 1)[1]) if names else None
         if cell is not None and cell.getSiteInst().getSitePinInst(pin.getName()) is None:
-            tied.append(pin)
-    for pin in tied:
-        net = pin.getNet()
-        net.getPins().remove(pin)
-        pin.getSiteInst().removePin(pin)
-        pin.setNet(None)
-    rest = [p for p in pins if p not in set(tied)]
-    if rest:
-        rwroute(design, [
-            "--useUTurnNodes", "--nonTimingDriven", "--maxIterations", "30"], rest, True)
-    # What is still open stays open (run94's block: a RAM32M16's RAMH/I in every copy, which
-    # Vivado drove from a LUT it uses as a ground source; ArrayBuilder removes such sources with
-    # the block's constants, so copying the block's route leaves it without a driver).
-    left = len([p for p in rest if not p.isRouted()])
+            tied.add(pin)
+            pin.getNet().getPins().remove(pin)
+            pin.getSiteInst().removePin(pin)
+            pin.setNet(None)
+    rest = [p for p in pins if p not in tied]
+    reroute(design, rest, WIDE_BOX, soft=True)
     print("CONSTANTS_LEFT %d open: %d tied inside the site in the block, removed; %d still open, %.1f s" % (
-        len(pins), len(tied), left, time.time() - start))
+        len(pins), len(tied), len([p for p in rest if not p.isRouted()]), time.time() - start))
 
 
 def separate_conflicts(design, nets):
-    """RWRoute's overlap count misses two nets on one SLL bump (run88: "PIPs overused" on
-    BNODE/LAG_CASCOUT/UBUMP nodes of two mesh nets crossing an SLR, left by ArrayBuilder's pass).
-    Of the nets RWRoute routed, any that shares a node with another is routed again alone, with
-    the other's routes in place."""
+    """RWRoute's overlap count misses two nets on one SLL bump (run88: "PIPs overused" on two mesh
+    nets crossing an SLR). Any stitching net that shares a node with another is routed again in
+    ArrayBuilder's box, moving other routes aside (alone in the wide box it went far: run93)."""
     for attempt in range(5):
         owner, clash = {}, []
         for net in nets:
             for pip in net.getPIPs():
                 # Some Laguna wires have no node; their tile and wire name stand for it.
                 ends = ((pip.getStartNode(), pip.getStartWireName()), (pip.getEndNode(), pip.getEndWireName()))
-                for node, wire in ends:
-                    key = str(node) if node is not None else "%s/%s" % (pip.getTile().getName(), wire)
-                    if key in owner and owner[key] != net.getName():
-                        clash.append(net)
-                        break
-                    owner[key] = net.getName()
-                else:
-                    continue
-                break
+                keys = [str(n) if n is not None else "%s/%s" % (pip.getTile().getName(), w) for n, w in ends]
+                if any(owner.get(k, net.getName()) != net.getName() for k in keys):
+                    clash.append(net)
+                    break
+                for k in keys:
+                    owner[k] = net.getName()
         if not clash:
             print("CONFLICTS 0 among %d routed nets" % len(nets))
             return
@@ -1367,11 +1474,7 @@ def separate_conflicts(design, nets):
                                                                        ", ".join(n.getName() for n in clash[:4])))
         for net in clash:
             net.unroute()
-            # Routed alone in a wide box, the net found a free SLL only far away (run93: 17.9 ns of
-            # wire, 54 MHz); in ArrayBuilder's box, moving other routes aside, it stays short.
-            rwroute(design, [
-                "--fixBoundingBox", "--useUTurnNodes", "--nonTimingDriven", "--maxIterations", "30"],
-                list(net.getSinkPins()), True)
+            reroute(design, list(net.getSinkPins()), FIXED_BOX, soft=True)
 
 
 class JavaOut(object):
@@ -1429,172 +1532,9 @@ def serve(args):
         n += 1
 
 
-# ---- Logic around the copies, placed while the block is -----------------------------------------
-# Vivado will not place or route around black boxes (DRC INBB-3), so each block is filled with a
-# placeholder: one flop on every port bit, clocked by the block's clock. Vivado places the logic
-# around the copies with the placeholders held in the copies' rectangles, while the block itself
-# is placed and routed. The placeholders are then taken out again, and ArrayBuilder stamps the
-# copies into that placed design and RWRoute connects them, as for a design with nothing around.
-#   rapidwright.py shell <top_blackbox.dcp> <shell.edf> <clock> <part> <plan.json> <blocks.txt> <shell_pblocks.txt>
-#   rapidwright.py unshell <shell.dcp> <top_shell.dcp> <top_blackbox.dcp>
-# plan.json is the copy grid the check chose ({"rect", "xs", "ys"}); each block's rectangle, with
-# its DSP and RAM columns, goes to shell_pblocks.txt for Vivado.
-
-def black_boxes(top):
-    return [i for i in top.getCellInsts() if i.getProperty(EDIFCellInst.BLACK_BOX_PROP) is not None]
-
-
-def shell(args):
-    top_dcp, out_edf, clock, part, plan_path, blocks_path, pblocks_path = args
-    plan = json.load(open(plan_path))
-    x0, y0, x1, y1 = parse_rect(plan["rect"])
-    geo = geometry(part)
-    grid = [line.split() for line in open(blocks_path).read().splitlines() if line.strip()]
-    rows = max(int(r) for _, r, _ in grid) + 1
-    out = open(pblocks_path, "w")
-    for name, row, col in grid:
-        # As place() lays the copies out: grid rows count downward, device rows upward.
-        x, y = plan["xs"][int(col)], plan["ys"][rows - 1 - int(row)]
-        rect = (x, y, x + x1 - x0, y + y1 - y0)
-        ranges = geo.describe(rect)["ranges"]
-        out.write("%s SLICE_X%dY%d:SLICE_X%dY%d %s\n" % ((name,) + rect + (" ".join(r.split(" ")[0] for _, r in sorted(ranges.items())),)))
-    out.close()
-    design = read_checkpoint(top_dcp)
-    netlist = design.getNetlist()
-    top = netlist.getTopCell()
-    boxes = black_boxes(top)
-    if not boxes:
-        die("no black-box blocks in " + top_dcp)
-    cell = boxes[0].getCellType()
-    fdre = netlist.getHDIPrimitive(Unisim.FDRE)
-    vcc = EDIFTools.getStaticNet(NetType.VCC, cell, netlist)
-    gnd = EDIFTools.getStaticNet(NetType.GND, cell, netlist)
-    clk_port = cell.getPort(clock)
-    if clk_port is None:
-        die("the block has no port %s" % clock)
-    clk = cell.createNet("ph_clk")
-    clk.createPortInst(clk_port)
-    n = 0
-    for port in cell.getPorts():
-        if port == clk_port:
-            continue
-        for i in range(port.getWidth()):
-            ff = cell.createChildCellInst("ph_ff_%d" % n, fdre)
-            net = cell.createNet("ph_net_%d" % n)
-            n += 1
-            if port.isBus():
-                net.createPortInst(port, i)
-            else:
-                net.createPortInst(port)
-            clk.createPortInst("C", ff)
-            vcc.createPortInst("CE", ff)
-            gnd.createPortInst("R", ff)
-            if port.isInput():
-                net.createPortInst("D", ff)
-            else:
-                net.createPortInst("Q", ff)
-                gnd.createPortInst("D", ff)
-    for box in boxes:
-        box.removeProperty(EDIFCellInst.BLACK_BOX_PROP)
-    netlist.exportEDIF(out_edf)
-    print("SHELL %d blocks, %d placeholder flops each" % (len(boxes), n))
-
-
-def unshell(args):
-    shell_dcp, out_dcp, top_dcp = args
-    design = read_checkpoint(shell_dcp)
-    netlist = design.getNetlist()
-    top = netlist.getTopCell()
-    names = [i.getName() for i in black_boxes(read_checkpoint(top_dcp).getNetlist().getTopCell())]
-    # The placeholders' physical cells and their routes go; so do the routes of every net that
-    # reaches a block, the clock and the constants, which RWRoute routes once the copies are in.
-    # Whole sites go: Vivado also put input-register cells (CE1_IMR, BX_IMR) in the placeholders'
-    # sites, named after the site rather than the block (run92: 41 sites left in one copy). Only
-    # placeholders sit in the copies' rectangles, which are closed to everything else.
-    sites = set()
-    for cell in list(design.getCells()):
-        if cell.getName().split("/")[0] in names and cell.getSiteInst() is not None:
-            sites.add(cell.getSiteInst())
-    # Only the branches into the placeholders are cut: the rest of a net's route (rst to the flops
-    # of a cluster's arbiter, run95) stays as Vivado made it, and RWRoute adds the copies' pins.
-    branches, driven = {}, set()
-    for site_inst in sites:
-        for pin in site_inst.getSitePinInsts():
-            net = pin.getNet()
-            if net is None or net.isStaticNet() or net.isClockNet():
-                continue
-            if pin.isOutPin():
-                driven.add(net.getName())
-            else:
-                branches.setdefault(net.getName(), (net, []))[1].append(pin)
-    for net, pins in branches.values():
-        DesignTools.unroutePins(net, pins)
-    removed = len(sites)
-    for site_inst in sites:
-        design.removeSiteInst(site_inst)
-    nets = set()
-    for name in names:
-        for port_inst in top.getCellInst(name).getPortInsts():
-            if port_inst.getNet() is not None:
-                parent = netlist.getParentNet(EDIFHierNet(netlist.getTopHierCellInst(), port_inst.getNet()))
-                nets.add(parent.getHierarchicalNetName())
-    unrouted = 0
-    for net in design.getNets():
-        # Nets the placeholders drove lose their whole route (its source is gone); the clock and
-        # the constants are routed again by RWRoute over the whole array.
-        if net.isStaticNet() or net.isClockNet() or net.getName() in driven:
-            if net.hasPIPs():
-                net.unroute()
-                unrouted += 1
-    # Vivado gives every block its own cell, and drops the ports of some (run91: 2 of 8 multicore
-    # clusters no longer matched the block). Each block becomes one empty cell with the original
-    # ports again, and a dropped port is reconnected as the original top connected it.
-    orig_top = read_checkpoint(top_dcp).getNetlist().getTopCell()
-    original = black_boxes(orig_top)[0].getCellType()
-    fresh = EDIFCell(top.getLibrary(), original.getName() + "_shell")
-    for port in original.getPorts():
-        fresh.createPort(port)
-    reconnected = 0
-    for name in names:
-        inst = top.getCellInst(name)
-        # Ports Vivado added (a replicated net's alias) are not the block's: disconnected.
-        for pi in list(inst.getPortInsts()):
-            if fresh.getPortByPortInstName(pi.getName()) is None and pi.getNet() is not None:
-                pi.getNet().removePortInst(pi)
-        inst.setCellType(fresh)
-        for opi in orig_top.getCellInst(name).getPortInsts():
-            if inst.getPortInst(opi.getName()) is not None or opi.getNet() is None:
-                continue
-            onet = opi.getNet()
-            kinds = set(pi.getCellInst().getCellType().getName() for pi in onet.getPortInsts() if pi.getCellInst() is not None)
-            if "VCC" in kinds or "GND" in kinds:
-                net = EDIFTools.getStaticNet(NetType.VCC if "VCC" in kinds else NetType.GND, top, netlist)
-            else:
-                net = top.getNet(onet.getName()) or top.createNet(onet.getName())
-            port = fresh.getPortByPortInstName(opi.getName())
-            if port.isBus():
-                net.createPortInst(port, opi.getIndex(), inst)
-            else:
-                net.createPortInst(port, inst)
-            reconnected += 1
-        inst.addProperty(EDIFCellInst.BLACK_BOX_PROP, True)
-    print("UNSHELL reconnected %d block ports Vivado had dropped" % reconnected)
-    netlist.removeUnusedCellsFromAllWorkLibraries()
-    netlist.resetParentNetMap()
-    design.writeCheckpoint(out_dcp)
-    placed = len([c for c in design.getCells() if c.isPlaced()])
-    print("UNSHELL removed %d placeholder sites, unrouted %d nets; %d placed cells around the blocks" % (
-        removed, unrouted, placed))
-
-
-STEPS = {"group": group, "prefill": prefill, "group_rest": group_rest, "harness": harness, "array": array,
-         "shell": shell, "unshell": unshell,
-         "check": check, "preload": preload, "fabric": fabric, "serve": serve}
-if len(sys.argv) < 2 or sys.argv[1] not in STEPS:
-    print("RAPIDWRIGHT FAILED: usage: rapidwright.py %s <arguments>" % "|".join(sorted(STEPS)))
+STEPS = {"prefill": prefill, "group_rest": group_rest, "harness": harness, "array": array,
+         "check": check, "preload": preload, "fabric": fabric}
+if sys.argv[1:2] != ["serve"]:
+    print("RAPIDWRIGHT FAILED: usage: rapidwright.py serve <queue dir>")
     sys.exit(1)
-try:
-    STEPS[sys.argv[1]](sys.argv[2:])
-except Failed, e:
-    print("RAPIDWRIGHT FAILED: %s" % e)
-    sys.exit(1)
+serve(sys.argv[2:])

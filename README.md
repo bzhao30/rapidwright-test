@@ -26,7 +26,6 @@ Set the machine paths at the top of `scripts/run.py` first. Sources are Verilog/
 | `--flat fresh` / `results/runM` / `none` / `only` | Run the flat baseline, reuse one, skip it, or run only it |
 | `--flat-place=-OPTION` | Extra `place_design` options for the flat baseline |
 | `--no-synth-cache` | Re-synthesize the unit instead of reusing `build/synth_cache/` |
-| `--outside parallel` | Experimental: place logic around the copies while the block builds |
 
 Output:
 - `results/runN/report.md`: summary, method, results, time per step, Claude's answer.
@@ -38,11 +37,11 @@ Output:
 
 | Step | What happens | Minutes (CVA6 3x7) |
 |---|---|---|
-| 1. Synthesis | Find the repeated unit in the hierarchy. Synthesize it once (cached), and the top with it as a black box, in parallel. | 9.4 cold, 1 cached |
+| 1. Synthesis | Find the repeated unit in the hierarchy. Synthesize it once (cached), and the top with it as a black box, in parallel. | 9.1 cold, 1 cached |
 | 2. Choice | Claude proposes block size and PBlock from the unit's resources and the device map. RapidWright checks fit, legal copy positions and SLR crossings; failures go back to Claude. | 0.7 |
 | 3. Group | RapidWright groups units into identical blocks. | 0.1 |
-| 4. Block | Vivado places and routes one block in the PBlock, routing contained, port flops standing in for neighbors. Blocks of 20k+ LUTs get full optimization at a 20% tighter target. | 33 |
-| 5. Array | RapidWright stamps the block at every position; RWRoute routes the wires between copies and the clock (BUFGCE at `BUFGCE_X2Y0`). | 7.4 |
+| 4. Block | Vivado places and routes one block in the PBlock, routing contained, port flops standing in for neighbors. The clock is real: a buffer with its tree routed from the root the array will use. Blocks of 20k+ LUTs get full optimization at a 20% tighter target. | 36 |
+| 5. Array | RapidWright stamps the block at every position; RWRoute routes the wires between copies, and the clock from the same root (BUFGCE at `BUFGCE_X2Y0`). | 6.1 |
 | 6. Outside logic | Only if logic sits around the units: Vivado places it, with the copies locked. | none here |
 
 - All RapidWright steps run in one JVM (`rapidwright.py serve`), so the device loads once.
@@ -69,7 +68,7 @@ Same RTL, part, clock and Vivado for both flows. Fmax = 1000 / (period − WNS).
 
 | Design | Flat Vivado (min / MHz) | Ours (min / MHz) | Time | Fmax | Hold |
 |---|---|---|---|---|---|
-| CVA6 3x7, 21 cores, 10.2 ns | 126.3 / 69.0 | 50.8 / 90.0 | 2.5x faster | +30% | -0.122 ns |
+| CVA6 3x7, 21 cores, 10.2 ns | 120.5 / 69.0 | 51.8 / 90.8 | 2.3x faster | +32% | -0.172 ns |
 | CVA6 3x4, 12 cores, 12 ns | 84.5 / 82.5 | 25.1 / 84.7 | 3.4x faster | +3% | -0.195 ns |
 | systolic64, 4096 PEs, 1.8 ns | 56.8 / 397.3 | 13.8 / 342.6 | 4.1x faster | -14% | -0.198 ns |
 | multicore, 64 cores, 2.5 ns | 12.0 / 247.8 | 24.2 / 227.7 | 2x slower | -8% | |
@@ -87,18 +86,19 @@ All have 0 route errors.
 
 ### Known issues
 
-- **Hold fails** in every pre-implemented result.
-  - RWRoute's clock tree has no per-region deskew, so a copy spanning two clock regions sees about 0.47 ns of skew.
-  - Vivado's deskew (`update_clock_routing`) segfaults on the stitched designs.
-- **Fmax on systolic64** is below flat because RWRoute routes SLR crossings without timing.
-- **`--outside parallel`** leaves pins Vivado reads as unplaced; not the default.
+- **Hold fails slightly** (CVA6: -0.17 ns). The block meets hold by only +0.006 ns, and the few control nets that leave the PBlock are rerouted per copy without timing (run116: 879 of 939 failing setup endpoints are CE pins).
+- **systolic64 Fmax** is below flat: RWRoute routes SLR crossings without timing.
 
 ### Pitfalls fixed along the way
 
-- **PBlock near an SLR edge:** routing uses wires that copies don't have. The check now rejects these rectangles.
-- **Control nets (CE, R, S, CLR, PRE, WE):** reachable only from SLL tiles. They are routed before containment.
-- **High-fanout reset into every copy:** register it inside the unit. Otherwise RWRoute routes 40k connections.
-- **Vivado 2024.2 flat crash on a 3500-load reset:** fixed with `(* max_fanout = 256 *)`.
-- **Carry LUT A6 / constant pins:** pins dropped by ArrayBuilder are added back and routed.
-- **RWRoute gives up on some nets:** they are unrouted and rerouted in a 12x120 box.
-- **RWRoute's final `checkPIPsUsage`:** took 175 s per call, so it is skipped.
+| Pitfall | Fix |
+|---|---|
+| PBlock near an SLR edge uses wires copies don't have | The check rejects it |
+| CE/R/S/CLR/PRE/WE nets reachable only from SLL tiles | Routed before containment |
+| High-fanout reset into every copy | Register it inside the unit |
+| Vivado 2024.2 flat crash on a 3500-load reset | `(* max_fanout = 256 *)` |
+| Constant pins ArrayBuilder drops (carry LUT A6) | Added back and routed |
+| RWRoute gives up on some nets | Rerouted in a 12x120 box |
+| RWRoute's final `checkPIPsUsage` takes 175 s per call | Skipped |
+| Block clock only estimated out of context | Real clock, same root as the array |
+| Later RWRoute calls rerouted the clock from their own root | Every call uses the array's root |

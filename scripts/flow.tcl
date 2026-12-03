@@ -12,9 +12,7 @@ set ::LARGE_BLOCK_LUTS 20000
 # Vivado stops improving a path once it meets the target.
 set ::LARGE_BLOCK_SQUEEZE 0.2
 
-proc die {msg} {
-    error $msg
-}
+proc die {msg} { error $msg }
 
 # Wall time since the process started, for finding where a slow run lost time.
 proc stamp {msg} {
@@ -120,7 +118,6 @@ proc cmd_synth_unit {params} {
     read_sources [dict get $params sources]
     set args [list -top [dict get $params unit] -part $::PART -mode out_of_context -max_dsp -1 {*}[source_args]]
     foreach g [dict get $params unit_generics] { lappend args -generic $g }
-    if {[dict exists $params synth_args]} { lappend args {*}[dict get $params synth_args] }
     synth_design {*}$args
     write_edif -force unit.edf
     return [dict create counts [cell_counts]]
@@ -232,6 +229,43 @@ proc route_contained {pblock} {
     if {[llength $ctrl] > 0} { set_property IS_ROUTE_FIXED 0 $ctrl }
 }
 
+# Out of context, the block's clock is only estimated: Vivado never routes it, so the block met
+# timing against skew it would not get in the array (+0.14 ns on run110's worst path, -0.45 ns in
+# the array, where RWRoute routes the clock). A real buffer at CLK_SRC, with its tree routed from
+# the root the array's clock will use (rapidwright.py clock_root), gives the block the array's
+# skew: run110's block reached 104.4 MHz with hold met, against 96.4 with the estimated clock.
+proc insert_clock_buffer {clock root} {
+    set net [get_nets -of_objects [get_ports $clock]]
+    set loads [get_pins -of_objects $net -filter {DIRECTION == IN}]
+    create_cell -reference BUFG rw_clk_bufg
+    create_net rw_clk_buf
+    disconnect_net -net $net -objects $loads
+    connect_net -hierarchical -net rw_clk_buf -objects [concat $loads [get_pins rw_clk_bufg/O]]
+    connect_net -net $net -objects [get_pins rw_clk_bufg/I]
+    set_property LOC $::CLK_SRC [get_cells rw_clk_bufg]
+    set_property USER_CLOCK_ROOT $root [get_nets rw_clk_buf]
+    stamp "clock buffer at $::CLK_SRC, root $root"
+}
+
+# Takes the buffer out again, so RapidWright gets the block as before: the clock straight from
+# the port, unrouted. The array's clock gets its own buffer and tree.
+proc remove_clock_buffer {clock} {
+    set buf [get_nets rw_clk_buf]
+    route_design -unroute -nets $buf
+    set loads [get_pins -of_objects $buf -filter {DIRECTION == IN}]
+    set net [get_nets -of_objects [get_ports $clock]]
+    # lock_design made them DONT_TOUCH, and Vivado then refuses the edit (run112).
+    set locked [get_property DONT_TOUCH $net]
+    set_property DONT_TOUCH 0 [get_nets [concat $net $buf]]
+    set_property DONT_TOUCH 0 [get_cells rw_clk_bufg]
+    disconnect_net -net $buf -objects [concat $loads [get_pins rw_clk_bufg/O]]
+    disconnect_net -net $net -objects [get_pins rw_clk_bufg/I]
+    remove_cell rw_clk_bufg
+    remove_net $buf
+    connect_net -hierarchical -net $net -objects $loads
+    set_property DONT_TOUCH $locked $net
+}
+
 # Places and routes one block inside its PBlock, with port flops from rapidwright.py harness.
 # run.py starts this process while Claude chooses the block, so the device, which takes most of
 # a minute to load, is loaded by the time the block exists. run.py then writes "ready" with the
@@ -239,11 +273,15 @@ proc route_contained {pblock} {
 proc cmd_impl {params} {
     load_device_and_wait "the block was not built"
     stamp "block ready"
-    set ranges [string trim [read_file ready]]
+    set ready [read_file ready]
+    set ranges [string trim [lindex [split $ready \n] 0]]
+    set root ""
+    regexp -line {^ROOT (\S+)} $ready -> root
     regexp -line {^CLOCK (\S+)} [read_file [dict get $params info]] -> clock
     open_checkpoint [dict get $params harness_dcp]
     stamp "opened"
     create_clock -name $clock -period $::PERIOD [get_ports $clock]
+    if {$root ne ""} { insert_clock_buffer $clock $root }
     set pb [create_pblock pb_block]
     resize_pblock $pb -add $ranges
     add_cells_to_pblock $pb -top
@@ -273,9 +311,6 @@ proc cmd_impl {params} {
         set place_args {-no_fanout_opt -directive RuntimeOptimized}
         set opt_args {-directive RuntimeOptimized}
     }
-    if {[dict exists $params place_directive]} {
-        set place_args [list -no_fanout_opt -directive [dict get $params place_directive]]
-    }
     set_clock_uncertainty -setup $margin [get_clocks $clock]
     opt_design {*}$opt_args
     stamp "$luts LUTs, margin $margin ns: place_design $place_args"
@@ -294,6 +329,7 @@ proc cmd_impl {params} {
     dict set result port_in_wns [worst_slack max -from $flops]
     dict set result port_out_wns [worst_slack max -to $flops]
     if {[dict get $result errors] != 0} { die "block has [dict get $result errors] routing errors inside its PBlock" }
+    if {$root ne ""} { remove_clock_buffer $clock }
     write_checkpoint -force [dict get $params out_dcp]
     write_edif -force [file rootname [dict get $params out_dcp]].edf
     dict set result clock $clock
@@ -305,34 +341,6 @@ proc cmd_impl {params} {
 # them to Vivado here). Everything placed is locked first, and every signal net already routed in
 # full, which is the routing inside each copy. (lock_design -level routing, then unlocking the
 # clock and constants, ran over 25 minutes on run64; this takes 8 s.)
-# Places and routes the logic around the copies while the block is built: each block is a
-# placeholder (one flop per port bit, rapidwright.py shell), held in its copy's rectangle, which
-# is closed to everything else. rapidwright.py unshell then takes the placeholders out again.
-proc cmd_shell {params} {
-    load_device_and_wait "the shell was not built"
-    set clock [dict get $params clock]
-    read_edif [dict get $params shell_edf]
-    link_design -top $::TOP -part $::PART -mode out_of_context
-    stamp "opened"
-    create_clock -name $clock -period $::PERIOD [get_ports $clock]
-    set_property HD.CLK_SRC $::CLK_SRC [get_ports $clock]
-    foreach line [split [string trim [read_file [dict get $params shell_pblocks]]] \n] {
-        set pb [create_pblock pb_[lindex $line 0]]
-        resize_pblock $pb -add [lrange $line 1 end]
-        add_cells_to_pblock $pb [get_cells [lindex $line 0]]
-        set_property EXCLUDE_PLACEMENT 1 $pb
-    }
-    # No opt_design: it would remove the placeholders, which drive nothing or are driven by nothing.
-    # No replication or physical synthesis either: they add ports to the blocks (run91).
-    place_design -directive RuntimeOptimized -no_fanout_opt -no_psip
-    stamp "placed"
-    route_design -directive RuntimeOptimized -no_psir
-    stamp "routed"
-    write_checkpoint -force [dict get $params out_dcp]
-    write_edif -force [file rootname [dict get $params out_dcp]].edf
-    return [dict create cells [llength [get_cells -hierarchical -filter {IS_PRIMITIVE && IS_PLACED}]]]
-}
-
 proc cmd_outside {params} {
     load_device_and_wait "the array was not built"
     set clock [dict get $params clock]

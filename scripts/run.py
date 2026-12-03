@@ -78,8 +78,6 @@ STEPS = {
 }
 # RWRoute can stall on a congested array, so ArrayBuilder fails after this long.
 ARRAYBUILDER_LIMIT_S = 30 * 60
-# Rows a PBlock keeps from the top and bottom of its SLR (rapidwright.py EDGE_ROWS).
-EDGE_ROWS = 12
 # The largest share of the SLLs under the copy grid that the wires crossing one SLR boundary may
 # need. The 64x64 array congested RWRoute for 17 minutes at 30% (run41) and routed in 1-1.5 at 6%.
 SLL_SHARE = 0.15
@@ -782,8 +780,8 @@ def judge(d, block, job, g):
         problems.append("%d sites of the rectangle are not slices (hole or device edge)" % g["missing"])
     if len(g["slrs"]) != 1:
         problems.append("crosses an SLR boundary")
-    elif g.get("edge_rows") is not None and g["edge_rows"] < EDGE_ROWS:
-        problems.append("%d slice rows from the top or bottom of its SLR; it needs %d" % (g["edge_rows"], EDGE_ROWS))
+    elif g.get("edge_rows") is not None and g["edge_rows"] < g["edge_rows_needed"]:
+        problems.append("%d slice rows from the top or bottom of its SLR; it needs %d" % (g["edge_rows"], g["edge_rows_needed"]))
     for k in ("LUT", "FF"):
         if use[k] > 0.9 * cap[k]:
             problems.append("%s use %d is over 90%% of %d" % (k, use[k], cap[k]))
@@ -812,7 +810,7 @@ def judge(d, block, job, g):
             "copies": (d["unit_rows"] // block["tr"]) * (d["unit_cols"] // block["tc"]),
             "util": dict((k, round(use[k] / float(cap[k]), 3)) for k in use if cap[k]), "sll_use": sll_use,
             "positions": g["positions"], "pblock": (block["rect"] + " " + hard).strip(),
-            "grid": dict((k, g["grid"][k]) for k in ("xs", "ys")) if g.get("grid") else None}
+            "grid": dict((k, g["grid"][k]) for k in ("xs", "ys", "clock_root")) if g.get("grid") else None}
 
 
 # Where a candidate's exact tile pattern allows no copy grid, a shift of a few slices often does.
@@ -887,19 +885,15 @@ def port_slack(block):
     return min(values) if values else 0.0
 
 
-def start_block_vivado(cfg, work):
-    p = lambda name: os.path.join(work, name)
-    return start_early(cfg, "impl", {"harness_dcp": p("block_flops.dcp"), "info": p("info.txt"),
-                                     "out_dcp": p("block_routed_flops.dcp")}, work)
-
-
 def after_top_synthesis(cfg, d, top_job, rw, work):
     """Starts the block's Vivado now, so it has loaded the device by the time the block exists,
     and has RapidWright fill in the units once the top is synthesized. Started when only the top's
     synthesis is left: with the unit's and the top's synthesis both running too, three Vivado
     processes loading the device slowed synthesis by minutes (run48). Returns the block's Vivado
     job and a job giving the prefill's step number."""
-    block_vivado = start_block_vivado(cfg, work)
+    p = lambda name: os.path.join(work, name)
+    block_vivado = start_early(cfg, "impl", {"harness_dcp": p("block_flops.dcp"), "info": p("info.txt"),
+                                             "out_dcp": p("block_routed_flops.dcp")}, work)
     def go():
         top_job.result()
         return rw.send("prefill", [d["top_edf"], d["unit_edf"], d["unit_cell"], d["unit_grid"]], os.path.join(work, "prefill.log"))
@@ -923,40 +917,16 @@ def build(cfg, d, checked, work, final_dcp, times, after_top, rw):
     with open(p("info.txt")) as f:
         info = dict(line.split() for line in f if line.strip())
     clock, outside = info["CLOCK"], int(info["OUTSIDE"])
-    cells_around = outside
     times["group"] = time.time() - t0
     t0 = time.time()
     step("Placing and routing one block in %s" % ranges)
     rw.run("harness", ["add", p("block_synth.dcp"), p("block_flops.dcp"), clock, ranges, p("side_map.txt")], p("harness_add.log"))
-    mark_ready(work, ranges)
-    # Logic around the copies, which RapidWright cannot place, is placed by its own Vivado while
-    # the block is, around placeholders in the copies' rectangles (rapidwright.py shell).
-    top_dcp, shell_job = p("top_blackbox.dcp"), None
-    if outside and checked.get("grid") and cfg.get("outside") == "parallel":
-        shell_dir = p("shell")
-        os.makedirs(shell_dir, exist_ok=True)
-        # Vivado's link_design -top finds an EDIF top only in a file named after it.
-        save(os.path.join(shell_dir, "plan.json"), {"rect": block["rect"], "xs": checked["grid"]["xs"], "ys": checked["grid"]["ys"]})
-        shell_job = start_early(cfg, "shell", {"shell_edf": os.path.join(shell_dir, cfg["top"] + ".edf"), "clock": clock,
-                                               "shell_pblocks": os.path.join(shell_dir, "shell_pblocks.txt"),
-                                               "out_dcp": os.path.join(shell_dir, "shell.dcp")}, shell_dir)
-        rw.run("shell", [p("top_blackbox.dcp"), os.path.join(shell_dir, cfg["top"] + ".edf"), clock, PART, os.path.join(shell_dir, "plan.json"),
-                         p("blocks.txt"), os.path.join(shell_dir, "shell_pblocks.txt")], p("shell.log"))
-        mark_ready(shell_dir)
+    root = (checked.get("grid") or {}).get("clock_root")
+    mark_ready(work, ranges + ("\nROOT %s" % root if root else ""))
     block_result = numbers(block_vivado.result())
     times["block"] = time.time() - t0
     print("Block alone: WNS %s ns (%s MHz)" % (block_result.get("wns"), block_result.get("fmax")))
-    if shell_job:
-        t0 = time.time()
-        step("Waiting for the %d cells around the copies, placed and routed alongside the block (Vivado)" % outside)
-        try:
-            shell_job.result()
-            rw.run("unshell", [os.path.join(p("shell"), "shell.dcp"), p("top_shell.dcp"), p("top_blackbox.dcp")], p("unshell.log"))
-            top_dcp, outside = p("top_shell.dcp"), 0
-        except ToolError as e:
-            print("The parallel placement of the logic around the copies failed, so Vivado places it after the array: %s" % e)
-        times["outside"] = time.time() - t0
-    # Otherwise Vivado finishes the array: it places that logic once the copies are in.
+    # Logic around the copies, which RapidWright cannot place, is placed by Vivado once they are in.
     array_dcp = p("array.dcp") if outside else final_dcp
     if outside:
         outside_vivado = start_early(cfg, "outside", {"array_dcp": array_dcp, "out_dcp": final_dcp, "clock": clock,
@@ -964,9 +934,9 @@ def build(cfg, d, checked, work, final_dcp, times, after_top, rw):
 
     t0 = time.time()
     step("Stamping %d copies and routing the array (ArrayBuilder, RWRoute)" % checked["copies"])
-    rw.run("array", [p("block_routed_flops.dcp"), p("block_routed.dcp"), clock, ranges, top_dcp, p("side_map.txt"),
+    rw.run("array", [p("block_routed_flops.dcp"), p("block_routed.dcp"), clock, ranges, p("top_blackbox.dcp"), p("side_map.txt"),
                      p("blocks.txt"), p("placement.txt"), p("copy_pblocks.txt"), p("grid.json"), array_dcp, cfg["period"], outside,
-                     port_slack(block_result)],
+                     port_slack(block_result), root or "-", CLK_SRC],
            p("array.log"), ARRAYBUILDER_LIMIT_S)
     with open(p("array.log"), errors="replace") as f:
         log = f.read()
@@ -982,15 +952,8 @@ def build(cfg, d, checked, work, final_dcp, times, after_top, rw):
         step("Placing the %d cells around the copies and routing the array (Vivado)" % outside)
         mark_ready(p("outside"))
         outside_vivado.result()
-        times["outside"] = times.get("outside", 0) + time.time() - t0
-    if shell_job and outside == 0:
-        with open(p("copy_pblocks.txt")) as f:
-            placed = sorted(line.split()[:2] for line in f if line.strip())
-        with open(os.path.join(p("shell"), "shell_pblocks.txt")) as f:
-            planned = sorted(line.split()[:2] for line in f if line.strip())
-        if placed != planned:
-            print("WARNING: the copies were placed off the planned grid that the logic around them was placed for")
-    return {"clock": clock, "outside": outside, "shell": cells_around if shell_job and outside == 0 else 0, "block": block_result, "grid": load(p("grid.json")), "abandoned": abandoned,
+        times["outside"] = time.time() - t0
+    return {"clock": clock, "outside": outside, "block": block_result, "grid": load(p("grid.json")), "abandoned": abandoned,
             "unrouted_left": int(left)}
 
 
@@ -1075,7 +1038,7 @@ def write_report(path, cfg, r, flat):
               "resources fit, every copy has a legal identical position, and the SLR crossings have enough SLLs. Failures go "
               "back to Claude with the reasons.",
               "  3. **Implement one block:** Vivado places and routes one copy inside the PBlock, with flops on its ports and "
-              "routing kept inside the PBlock. Large blocks get full optimization (opt, fanout replication, phys_opt) at a "
+              "routing kept inside the PBlock, and a real clock routed from the root the array's clock will use. Large blocks get full optimization (opt, fanout replication, phys_opt) at a "
               "target 20%% tighter than asked%s." % (
                   " (this block alone: %s MHz)" % b["fmax"] if b.get("fmax") else ""),
               "  4. **Stamp and stitch:** RapidWright (ArrayBuilder) copies the placed and routed block to every position; "
@@ -1084,9 +1047,7 @@ def write_report(path, cfg, r, flat):
               "  5. **Time it:** Vivado opens the result only to report timing and route status (not counted in compile time).",
               ""]
     if (r.get("timing") or {}).get("hold", 0) < 0:
-        lines += ["Known gap: hold fails in the pre-implemented result. RWRoute builds the clock tree without Vivado's "
-                  "per-clock-region deskew, so a copy spanning two clock regions sees about 0.47 ns of skew between them. "
-                  "Vivado's own deskew (update_clock_routing) crashes on the stitched design.", ""]
+        lines += ["Known gap: hold fails slightly in the pre-implemented result (see the README's known issues).", ""]
     lines += ["## Results", "", "Flat baseline: %s." % flat.get("source"), "",
               "| | Flat Vivado | Pre-implemented |", "|---|---|---|",
               "| Compile time (min) | %s | %s |" % (show(flat.get("minutes")), show(r.get("minutes"))),
@@ -1105,8 +1066,6 @@ def write_report(path, cfg, r, flat):
                 name = "Choice (block given by hand, so Claude isn't asked; RapidWright checks it fits)"
             if k == "array" and r.get("build", {}).get("outside"):
                 name = "Array (ArrayBuilder places the copies; Vivado routes them in the next step)"
-            if k == "outside" and r.get("build", {}).get("shell"):
-                name = "Outside logic (waiting for the Vivado that placed and routed the logic around the copies alongside the block)"
             lines.append("| **%s** | **%.1f** |" % (name, v / 60.0) if k == "total" else "| %s | %.1f |" % (name, v / 60.0))
         lines += ["", "Vivado then took %.1f min to open and time the result; that is not part of the compile time." % (t.get("vivado_seconds", 0) / 60.0)]
     c = r.get("check")
@@ -1119,9 +1078,6 @@ def write_report(path, cfg, r, flat):
             b.get("wns"), b.get("fmax"), b.get("port_in_wns"), b.get("port_out_wns")))
         if r["build"].get("outside"):
             lines.append("Vivado placed the %d cells around the copies and routed the whole array." % r["build"]["outside"])
-        if r["build"].get("shell"):
-            lines.append("Vivado placed and routed the %d cells around the copies while the block was built; RWRoute "
-                         "connected them to the copies." % r["build"]["shell"])
         elif not r["build"]["abandoned"]:
             lines.append("RWRoute routed every net in its first pass.")
         else:
@@ -1183,9 +1139,6 @@ def main():
     ap.add_argument("--block", help='"<rows>x<cols> SLICE_X..Y..:SLICE_X..Y.." to skip Claude')
     ap.add_argument("--unit", help="the repeated module (default: the outermost one with %d or more copies)" % MIN_COPIES)
     ap.add_argument("--flat", default="fresh", help="fresh, none, only (just the baseline), or a results/runN directory to reuse")
-    ap.add_argument("--outside", default="after", choices=["after", "parallel"],
-                    help="logic around the copies: placed by Vivado after the array (default), or in parallel with "
-                         "the block around placeholders (experimental: run95 left outside cells unplaced)")
     ap.add_argument("--flat-place", default="", help='extra place_design options for the flat baseline, such as '
                     '"-no_bufg_opt" (Vivado 2024.2 crashes replicating 12 CVA6 tile resets onto BUFG_FABRIC)')
     ap.add_argument("--no-synth-cache", action="store_true",
@@ -1201,7 +1154,7 @@ def main():
     os.makedirs(run_dir)
     sources, include_dirs, defines = expand_sources(a.sources)
     cfg = {"top": a.top, "period": a.period, "generics": a.generic, "sources": sources,
-           "include_dirs": include_dirs, "defines": defines, "flat_place": a.flat_place, "outside": a.outside,
+           "include_dirs": include_dirs, "defines": defines, "flat_place": a.flat_place,
            "synth_cache": not a.no_synth_cache}
     final_dcp = os.path.join(result_dir, "final.dcp")
     print("Run %s: %s" % (name, run_dir))
@@ -1249,7 +1202,7 @@ def main():
         print("PRE-IMPLEMENTED FLOW FAILED: %s" % e)
     finally:
         # The early Vivado runs wait for "ready"; on any failure before it, this ends them.
-        for work in (block_dir, os.path.join(block_dir, "outside"), os.path.join(block_dir, "shell")):
+        for work in (block_dir, os.path.join(block_dir, "outside")):
             os.makedirs(work, exist_ok=True)
             if not os.path.exists(os.path.join(work, "ready")):
                 open(os.path.join(work, "abort"), "w").close()
